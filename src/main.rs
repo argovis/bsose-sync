@@ -64,6 +64,15 @@ fn find_basin(basins: &netcdf::Variable, longitude: f64, latitude: f64) -> i32 {
     }   
 }
 
+fn read_text_attribute(variable: &netcdf::Variable, name: &str) -> String {
+    // return the named text attribute of a netcdf variable,
+    // or an empty string if the attribute is missing or isn't text.
+    match variable.attribute_value(name) {
+        Some(Ok(netcdf::AttrValue::Str(text))) => text,
+        _ => String::from("")
+    }
+}
+
 fn merge_and_sort_times(original: Vec<DateTime>, new: Vec<DateTime>) -> (Vec<DateTime>, Vec<usize>) {
     // merge new timesteps into old timesteps, and keep track of the insertion indexes
 
@@ -133,6 +142,12 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
     let hilat = args[4].parse::<usize>()?;
     let lolong = args[5].parse::<usize>()?;
     let hilong = args[6].parse::<usize>()?;
+    // time index range to load on this run, [lotime, hitime)
+    let lotime = args[7].parse::<usize>()?;
+    let hitime = args[8].parse::<usize>()?;
+    // optional: units and long name for the data variable, for upstream files that don't record them as attributes
+    let units_arg = args.get(9);
+    let long_name_arg = args.get(10);
 
     // mongodb setup
     // Load the MongoDB connection string from an environment variable:
@@ -158,7 +173,7 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
         .write_concern(write_concern.clone())
         .build();
 
-    // Rust structs to describe documents in the "bsose" collections
+    // Rust structs to describe documents in the "bgose" collections
     #[derive(Serialize, Deserialize, Debug, Clone)]
     struct Sourcedoc {
         source: Vec<String>,
@@ -166,7 +181,7 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[derive(Serialize, Deserialize, Debug, Clone)]
-    struct BsoseMetadoc {
+    struct BgoseMetadoc {
         _id: String,
         latitude: f64,
         longitude: f64,
@@ -182,7 +197,7 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[derive(Serialize, Deserialize, Debug, Clone)]
-    struct BsoseDocument {
+    struct BgoseDocument {
         _id: String,
         metadata: Vec<String>,
         basin: i32,
@@ -205,8 +220,8 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // collection objects
-    let bsose = client.database("argo").collection::<BsoseDocument>("bsose");
-    let bsose_meta = client.database("argo").collection::<BsoseMetadoc>("timeseriesMeta");
+    let bgose = client.database("argo").collection::<BgoseDocument>("bgose");
+    let bgose_meta = client.database("argo").collection::<BgoseMetadoc>("timeseriesMeta");
   
     let file = netcdf::open(filename)?;
 
@@ -235,21 +250,24 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
     let cell_z_size = &file.variable("drF").expect("Could not find variable 'drF'");
     let reference_density_profile = &file.variable("rhoRef").expect("Could not find variable 'rhoRef'");
     let datavar = &file.variable(dv).expect("Could not find data variable");
-    let mut units: String = String::from("");
-    let mut long_name: String = String::from("");
-    if let netcdf::AttrValue::Str(u) = datavar.attribute_value("units").unwrap()? {
-        units = u;
+    // units and long name: use the command line value if given, otherwise the file attribute, otherwise an empty string
+    let mut units: String = read_text_attribute(datavar, "units");
+    let mut long_name: String = read_text_attribute(datavar, "long_name");
+    if let Some(u) = units_arg {
+        units = u.clone();
     }
-    if let netcdf::AttrValue::Str(u) = datavar.attribute_value("long_name").unwrap()? {
-        long_name = u;
+    if let Some(u) = long_name_arg {
+        long_name = u.clone();
     }
 
     // construct metadata
-    let n_timesteps = time.len();
+    if lotime >= hitime || hitime > time.len() {
+        return Err(format!("bad time index range {}..{}; file has {} timesteps", lotime, hitime, time.len()).into());
+    }
     let mut timeseries = Vec::new();
     let mut merged_times: Vec<DateTime> = Vec::new();
     let mut inserted_indexes: Vec<usize> = Vec::new();
-    for timeidx in 0..n_timesteps {
+    for timeidx in lotime..hitime {
         timeseries.push(bson::DateTime::parse_rfc3339_str((t0 + Duration::seconds(time.value::<i64, _>(timeidx)?)).to_rfc3339().replace("+00:00", "Z")).unwrap());
     }
 
@@ -264,14 +282,14 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
             let metaid = format!("{:.3}_{:.3}", lon_val.clone(), lat_val.clone());
 
             // Check if a document with property "_id" matching id exists
-            let existing_metadoc = bsose_meta.find_one(doc! { "_id": metaid.clone() }, None).await?;
+            let existing_metadoc = bgose_meta.find_one(doc! { "_id": metaid.clone() }, None).await?;
             if let Some(mut doc) = existing_metadoc {
                 // Append the value of timeseries to the existing "timeseries" property
                 (merged_times, inserted_indexes) = merge_and_sort_times(doc.timeseries.clone(), timeseries.clone());
                 if inserted_indexes.len() > 0 {
                     doc.timeseries = merged_times.clone();
                     let filter = doc! {"_id": metaid };
-                    bsose_meta.replace_one(filter, doc, Some(replace_opts.clone())).await?;
+                    bgose_meta.replace_one(filter, doc, Some(replace_opts.clone())).await?;
                 }
             }
             else{
@@ -279,17 +297,17 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
                 inserted_indexes = (0..timeseries.len()).collect();
                 merged_times = timeseries.clone();
                 // generate and insert new metadata doc
-                bsose_meta.insert_one(BsoseMetadoc{
+                bgose_meta.insert_one(BgoseMetadoc{
                     _id: metaid.clone(),
                     latitude: lat_val.clone(),
                     longitude: lon_val.clone(),
-                    data_type: String::from("BSOSE-profile"),
+                    data_type: String::from("BGOSE-profile"),
                     date_updated_argovis: DateTime::now(),
                     timeseries: timeseries.clone(),
                     source: vec!(
                         Sourcedoc{
-                            source: vec!(String::from("BSOSE")),
-                            iter: String::from("156")
+                            source: vec!(String::from("BGOSE")),
+                            iter: String::from("042")
                         }
                     ),
                     cell_area: cell_area.value::<f64, _>((latidx, lonidx))?,
@@ -304,13 +322,13 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
             let basin = -1; //find_basin(&basins, lon_val.clone(), lat_val.clone());
             for levelidx in 0..depth.len() {
                 let mut datavar_profile = Vec::new();
-                for timeidx in 0..n_timesteps {
+                for timeidx in lotime..hitime {
                     datavar_profile.push(datavar.value::<f64, _>([timeidx, levelidx, latidx, lonidx])? as f64);
                 }
                 let id = format!("{:.3}_{:.3}_{:.3}", lon_val.clone(), lat_val.clone(), depth.value::<f64, _>(levelidx)?);
 
                 // Check if a document with property "_id" matching id exists
-                let existing_doc = bsose.find_one(doc! { "_id": id.clone() }, None).await?;
+                let existing_doc = bgose.find_one(doc! { "_id": id.clone() }, None).await?;
 
                 if let Some(mut doc) = existing_doc {
                     // if dv already exists in data_info, insert the data at the indexes indicated by inserted_indexes
@@ -335,9 +353,10 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
                         doc.data_info.2.push(vec!(units.clone(), long_name.clone()));
                     }
                     let filter = doc! {"_id": id };
-                    bsose.replace_one(filter, doc, Some(replace_opts.clone())).await?;
+                    bgose.replace_one(filter, doc, Some(replace_opts.clone())).await?;
                 } else {
-                    if !datavar_profile.iter().all(|&x| x == 0.0) {
+                    // land points are all 0 or all NaN (fill value), depending on the upstream product; don't make documents for them
+                    if !datavar_profile.iter().all(|&x| x == 0.0 || x.is_nan()) {
 
                         let mut new_data = Vec::new();
                         merge_data(&mut new_data, &datavar_profile, &inserted_indexes);
@@ -346,7 +365,7 @@ async fn routine() -> Result<(), Box<dyn std::error::Error>> {
                         // println!("insertion indexes: {:?}", inserted_indexes);
                         // println!("datavar_profile: {:?}", datavar_profile);
 
-                        bsose.insert_one(BsoseDocument {
+                        bgose.insert_one(BgoseDocument {
                             _id: id,
                             metadata: vec![format!("{:.3}_{:.3}", lon_val.clone(), lat_val.clone())],
                             basin: basin,
