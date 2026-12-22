@@ -10,6 +10,7 @@ while True:
     print('running through random checks for', year)
     thetaNC = xarray.open_dataset('data/'+str(year)+'/Theta_bsoseI156_'+str(year)+'_5day.nc')
     saltNC  = xarray.open_dataset('data/'+str(year)+'/Salt_bsoseI156_'+str(year)+'_5day.nc')
+    trac03NC  = xarray.open_dataset('data/'+str(year)+'/O2_bsoseI156_'+str(year)+'_5day.nc')
     longitudes = [float(x) for x in list(thetaNC.coords['XC'].values)]
     latitudes = [float(x) for x in list(thetaNC.coords['YC'].values)]
     levels = [float(x) for x in list(thetaNC.coords['Z'].values)]
@@ -41,6 +42,10 @@ while True:
             salt_idx = p['data_info'][0].index('SALT')
         except ValueError:
             salt_idx = -1
+        try:
+            trac03_idx = p['data_info'][0].index('TRAC03')
+        except ValueError:
+            trac03_idx = -1
 
         # extract variable vectors for the year in question
         if theta_idx > -1:
@@ -51,6 +56,10 @@ while True:
             salt = p['data'][salt_idx][(year-2013)*73:(year+1-2013)*73]
         else:
             salt = []
+        if trac03_idx > -1:
+            trac03 = p['data'][trac03_idx][(year-2013)*73:(year+1-2013)*73]
+        else:
+            trac03 = []
 
         # find this subset in the netcdf files
         lonidx = longitudes.index(lon)
@@ -62,6 +71,8 @@ while True:
         theta_timeseries = [float(x) for x in theta_timeseries]
         salt_timeseries = list(saltNC['SALT'][:,levelidx,latidx,lonidx].values)
         salt_timeseries = [float(x) for x in salt_timeseries]
+        trac03_timeseries = list(trac03NC['TRAC03'][:,levelidx,latidx,lonidx].values)
+        trac03_timeseries = [float(x) for x in trac03_timeseries]
 
         if not numpy.allclose(theta, theta_timeseries, equal_nan=True):
             logmessage += 'Theta mismatch\n'
@@ -69,8 +80,11 @@ while True:
         if not numpy.allclose(salt, salt_timeseries, equal_nan=True):
             logmessage += 'Salt mismatch\n'
             logmessage += 'Profile ID: ' + str(p['_id']) + '\n'
+        if not numpy.allclose(trac03, trac03_timeseries, equal_nan=True):
+            logmessage += 'Trac03 mismatch\n'
+            logmessage += 'Profile ID: ' + str(p['_id']) + '\n'
 
-        for f in [thetaNC, saltNC]:
+        for f in [thetaNC, saltNC, trac03NC]:
             # check metadata doc against all upstream files - assumed some things are a function only of lon,lat, recorded only once
 
             if f['rA'].values[latidx,lonidx] != m['cell_area']:
